@@ -2,17 +2,14 @@
 import {
   AREA_PAGES,
   DEFAULT_MIN_HEAT,
-  DEFAULT_QUALITY,
   HUYA_GROUP,
   HuyaOfflineError,
   HuyaRoomMissingError,
-  QUALITY_OPTIONS,
-  clearResolveCache,
   fetchRoom,
   parseRoomList,
-  resolveRoom,
   topRoomsOfArea,
-} from './api.js'
+} from './catalog.js'
+import { claimsLocalPath, handleLocalRequest, shutdown } from './gateway.js'
 
 const CONCURRENCY = 3
 
@@ -50,9 +47,8 @@ function toChannel(room) {
     // 未开播的手动房间照样列出，播放时现查
     name: room.offline ? `${room.nick || `虎牙 ${room.roomId}`} · 未开播` : room.name || `虎牙 ${room.roomId}`,
     deferredRef: `huya-${room.roomId}`,
-    // 清单和分片都由服务器转发（原因见下方 channelHlsMode）；防盗链请求头不下发给播放器，TXT/TVBox 订阅也能保留。
-    // 清单由模块每次播放请求取回并随结果交给代理，线路被拒时才能当场换线。
     proxyHls: true,
+    catchup: 'none',
     logo: room.logo || '',
     groupTitle: HUYA_GROUP,
   }
@@ -61,19 +57,11 @@ function toChannel(room) {
 export default {
   id: 'huya-live',
   name: '虎牙直播',
-  description: '按分类加入虎牙热门直播间，也可手动指定房间；播放时即时生成短期有效地址，线路被 CDN 拒绝时自动换线，清单与视频分片由服务器转发。',
+  description: '服务器读取虎牙 HS 直播流并封装为 HLS；订阅内的频道地址固定，播放器无需插件。',
   category: 'live',
-  // 整个模块全代理（2026-11-28）：播放器自己去取分片时（Ceau 等用 FFmpeg 默认 UA「Lavf」、不带 Referer），
-  // 虎牙 CDN 起初照回 200，约 2 分钟后把整条线路对这个出口拒掉（清单、分片一起 403），签名还没到期，
-  // 几条线路轮流被拒，最后全线不可用。分片改由服务器用浏览器 UA + Referer 回源后，TX 线一直撑到
-  // wsTime 到期（取页后 300 秒，CDN 约每 2 分钟复查一次，实测 350 秒被拒），到期重签照旧由 resolveFresh 处理。
-  // AL 线例外：不管谁取分片都约 2 分钟被拒（11-28 本机四轮 126～130 秒，全代理、直连、标识统一与否都一样），原因未明，
-  // 靠 resolveFresh 换线兜底，换线时序号跳变（各线路分片序号各自编号）。
-  // hlsProxy 用统一的 Chrome UA，Referer 取自 resolve 返回的 upstreamHeaders。
-  // 代价：视频经服务器转发，超清 2M 档每路约 0.4～2 Mbps，4K 约 20 Mbps。
-  // 输出时覆盖旧频道缓存（/relay/ → /proxy/）；订阅里已下发的 /relay/ 与无后缀地址靠 resolve 的 proxyHls 改走全代理。
+  catalogVersion: 2,
+  playbackRequiresEnabled: true,
   channelHlsMode: 'proxy',
-  // 纯直播：地址上的查询参数（?quality= 等）不当回看参数拼进签名地址
   capabilities: { cache: 'disk', resolve: true, epg: false, catchup: false },
   defaultRefreshMinutes: 30,
   minRefreshMinutes: 15,
@@ -88,7 +76,7 @@ export default {
       type: 'multiselect',
       options: Object.keys(AREA_PAGES).map(value => ({ value, label: value })),
       default: '一起看',
-      hint: '默认只选「一起看」：从官网专区挑选已核验的影视正片房间，按当前标题和最低人气筛选。赛事、网游等分类按需自己勾选。只用手动房间时，每类数量填 0。',
+      hint: '每类数量大于 0 时才自动加入房间。「一起看」按当前标题和最低人气筛选已核验的影视正片房间。',
     },
     {
       key: 'topPerArea',
@@ -98,7 +86,7 @@ export default {
       type: 'int',
       min: 0,
       max: 20,
-      default: 8,
+      default: 0,
       hint: '按当前人气从高到低，受最低人气过滤；填 0 只关闭自动分类。',
     },
     {
@@ -121,19 +109,7 @@ export default {
       multiline: true,
       placeholder: '660101\nhttps://www.huya.com/660101\n# 井号开头是注释',
       hint: '数字房间号和英文房间短名都支持。手填房间排在自动分类之前；没开播的也会列出，名字带「未开播」，主播开播后直接能播，名字等下次刷新更新。',
-      default: '',
-    },
-    {
-      key: 'quality',
-      section: '播放偏好',
-      label: '优先画质',
-      type: 'select',
-      options: QUALITY_OPTIONS,
-      default: DEFAULT_QUALITY,
-      hint: '房间没有目标档时自动选择不高于目标的最接近档位。电视端默认 2M，在清晰度和稳定性之间更均衡。'
-        + '「原画 / 最高画质」在赛事等有 4K、2K 的房间会取最高档（4K 约 20M 码率，需要带宽和设备跟得上）；房间没有 4K、2K 时就是原画。'
-        + '单个频道可在播放地址末尾加 ?quality= 覆盖：0 最高、20000 4K、14000 2K、4000 蓝光、2000 超清、500 流畅。'
-        + '视频经服务器转发，在外面看会占服务器所在网络的上行：超清每路约 0.4～2 Mbps，4K 约 20 Mbps。',
+      default: '333003',
     },
   ],
 
@@ -180,6 +156,10 @@ export default {
   },
 
   claimsRef: ref => /^huya-[a-z0-9_-]{1,64}$/i.test(String(ref || '')),
-  resolve: resolveRoom,
-  clearResolveCache,
+  resolve: async (ref, { selfBase } = {}) => selfBase && /^huya-[a-z0-9_-]{1,64}$/i.test(ref)
+    ? { url: `${selfBase}/huya-media/${ref.slice(5)}.m3u8` }
+    : { url: '', desc: '虎牙直播需要本机 HLS 服务' },
+  claimsLocalPath,
+  handleLocalRequest,
+  shutdown,
 }
